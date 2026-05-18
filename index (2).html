@@ -1,0 +1,464 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <title>VAPE SHOP VR — CYBERPUNK EDITION</title>
+  
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; }
+    body, html { width: 100%; height: 100%; overflow: hidden; background: #000; font-family: 'Courier New', monospace; }
+    
+    /* Скрытое видео для iOS */
+    #camFeed { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
+    
+    /* Стерео-рендерер (Задний фон AR + Three.js) */
+    #bgCanvas, #vrCanvas { position: absolute; top: 0; left: 0; width: 100%; height: 100%; }
+    #bgCanvas { z-index: 1; }
+    #vrCanvas { z-index: 2; }
+
+    /* HUD Оверлей поверх VR */
+    #hud-overlay {
+      position: absolute; top: 0; left: 0; width: 100%; height: 100%;
+      z-index: 3; pointer-events: none; display: flex;
+    }
+    
+    /* Разделение экрана для VR Box */
+    .eye-hud {
+      width: 50%; height: 100%; position: relative;
+      border: 1px solid rgba(0, 255, 255, 0.1);
+      display: flex; flex-direction: column; justify-content: space-between; padding: 20px;
+    }
+    
+    /* VR Разделитель по центру */
+    #vr-divider {
+      position: absolute; left: 50%; top: 0; width: 2px; height: 100%;
+      background: rgba(0, 255, 255, 0.3); z-index: 4; pointer-events: none;
+    }
+
+    /* Стиль текста в стиле Киберпанк */
+    .stat-box {
+      background: rgba(20, 0, 40, 0.7);
+      border: 2px solid #ff00ff;
+      box-shadow: 0 0 10px #ff00ff, inset 0 0 5px #00ffff;
+      color: #00ffff; padding: 8px 15px; font-size: 14px; font-weight: bold;
+      text-transform: uppercase; letter-spacing: 2px; border-radius: 5px;
+    }
+    
+    .top-bar { display: flex; justify-content: space-between; width: 100%; }
+    .bottom-bar { display: flex; justify-content: center; width: 100%; }
+
+    /* Эффект опьянения / размытия экрана */
+    .buzz-effect {
+      animation: matrix-glitch 0.5s infinite alternate;
+      filter: contrast(1.5) saturate(2);
+    }
+
+    @keyframes matrix-glitch {
+      0% { filter: hue-rotate(0deg) blur(0px); }
+      100% { filter: hue-rotate(20deg) blur(1.5px); }
+    }
+
+    /* Загрузочный экран */
+    #loading {
+      position: absolute; top: 0; left: 0; width: 100%; height: 100%;
+      background: #050010; z-index: 10; display: flex; flex-direction: column;
+      justify-content: center; align-items: center; color: #00ffff;
+    }
+    .start-btn {
+      margin-top: 20px; padding: 15px 30px; background: #ff00ff; border: none;
+      color: #fff; font-size: 18px; font-weight: bold; cursor: pointer;
+      box-shadow: 0 0 15px #ff00ff; border-radius: 5px; letter-spacing: 3px;
+    }
+  </style>
+</head>
+<body>
+
+  <video id="camFeed" autoplay playsinline muted></video>
+  <canvas id="bgCanvas"></canvas>
+  <canvas id="vrCanvas"></canvas>
+  
+  <div id="vr-divider"></div>
+  
+  <div id="hud-overlay">
+    <div class="eye-hud" id="left-eye-hud">
+      <div class="top-bar">
+        <div class="stat-box cash-display">CASH: $50</div>
+        <div class="stat-box order-display">WAITING CUSTOMER...</div>
+      </div>
+      <div class="bottom-bar">
+        <div class="stat-box alert-display">PINCH TO GRAB</div>
+      </div>
+    </div>
+    
+    <div class="eye-hud" id="right-eye-hud">
+      <div class="top-bar">
+        <div class="stat-box cash-display">CASH: $50</div>
+        <div class="stat-box order-display">WAITING CUSTOMER...</div>
+      </div>
+      <div class="bottom-bar">
+        <div class="stat-box alert-display">PINCH TO GRAB</div>
+      </div>
+    </div>
+  </div>
+
+  <div id="loading">
+    <h1>VAPE SHOP VR</h1>
+    <p style="color: #ff00ff; margin-top: 10px;">CYBERPUNK AR SIMULATOR</p>
+    <button class="start-btn" onclick="initGame()">START SYSTEM</button>
+  </div>
+
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+
+  <script>
+    let scene, camera, renderer;
+    let video, bgCanvas, bgCtx;
+    let hands, handMeshLeft, handMeshRight;
+    let particles = [];
+    let gameObjects = [];
+    let currentOrder = null;
+    let playerCash = 50;
+    let buzzActive = false;
+    let buzzTimer = 0;
+
+    // Параметры сигарет / вейпов на прилавке
+    const ITEMS = [
+      { id: 'vape_mint', name: 'MINT VAPE', color: 0x00ffcc, price: 15, cost: 8 },
+      { id: 'vape_purple', name: 'NEON GRAPE', color: 0x8800ff, price: 20, cost: 10 },
+      { id: 'sig_premium', name: 'CYBER CIG', color: 0xff0055, price: 25, cost: 12 }
+    ];
+
+    const CUSTOMER_ORDERS = ['MINT VAPE', 'NEON GRAPE', 'CYBER CIG'];
+
+    async function initGame() {
+      document.getElementById('loading').style.display = 'none';
+      
+      video = document.getElementById('camFeed');
+      bgCanvas = document.getElementById('bgCanvas');
+      bgCtx = bgCanvas.getContext('2d');
+      
+      // Настройка размеров под экран iPhone
+      bgCanvas.width = window.innerWidth;
+      bgCanvas.height = window.innerHeight;
+
+      // 1. ЗАПРОС ЗАДНЕЙ КАМЕРЫ (Специально для iOS Safari)
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: {
+            facingMode: { exact: "environment" },
+            width: { ideal: 1280 },
+            height: { ideal: 720 }
+          }
+        });
+        video.srcObject = stream;
+        video.play();
+      } catch (err) {
+        console.warn("Задняя камера недоступна, пробуем стандартную", err);
+        const stream = await navigator.mediaDevices.getUserMedia({ video: true });
+        video.srcObject = stream;
+        video.play();
+      }
+
+      // 2. ИНИЦИАЛИЗАЦИЯ THREE.JS (Stereo/SBS режим)
+      scene = new THREE.Scene();
+      camera = new THREE.PerspectiveCamera(60, (window.innerWidth / 2) / window.innerHeight, 0.1, 1000);
+      camera.position.set(0, 0, 5);
+
+      renderer = new THREE.WebGLRenderer({ canvas: document.getElementById('vrCanvas'), alpha: true, antialias: true });
+      renderer.setSize(window.innerWidth, window.innerHeight);
+      renderer.autoClear = false;
+
+      // Освещение в стиле киберпанк
+      const ambientLight = new THREE.AmbientLight(0xffffff, 0.4);
+      scene.add(ambientLight);
+      const dirLight = new THREE.DirectionalLight(0x00ffff, 0.8);
+      dirLight.position.set(0, 5, 5);
+      scene.add(dirLight);
+
+      // Сборка прилавка и товаров
+      createShopEnvironment();
+
+      // 3. СБОРКА КИБЕРПАНК ПЕРЧАТОК
+      handMeshLeft = createCyberGlove();
+      handMeshRight = createCyberGlove();
+      scene.add(handMeshLeft);
+      scene.add(handMeshRight);
+
+      // 4. НАСТРОЙКА MEDIAPIPE HANDS
+      hands = new Hands({
+        locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`
+      });
+
+      hands.setOptions({
+        maxNumHands: 2,
+        modelComplexity: 1,
+        minDetectionConfidence: 0.7,
+        minTrackingConfidence: 0.7
+      });
+
+      hands.onResults(onHandResults);
+
+      // Цикл обработки кадров камеры
+      function processVideo() {
+        if (video.readyState === video.HAVE_ENOUGH_DATA) {
+          bgCtx.drawImage(video, 0, 0, bgCanvas.width, bgCanvas.height);
+          hands.send({ image: video });
+        }
+        requestAnimationFrame(processVideo);
+      }
+      processVideo();
+
+      // Новый заказ каждые 8 секунд
+      generateOrder();
+      setInterval(generateOrder, 8000);
+
+      // Главный цикл рендера
+      animate();
+    }
+
+    // Создание 3D-модели кибер-перчатки
+    function createCyberGlove() {
+      const gloveGroup = new THREE.Group();
+      // Ладонь (куб с закруглением)
+      const handGeo = new THREE.BoxGeometry(0.6, 0.2, 0.6);
+      const handMat = new THREE.MeshStandardMaterial({ 
+        color: 0x111115, 
+        roughness: 0.5, 
+        metalness: 0.8,
+        emissive: 0x00ffff,
+        emissiveIntensity: 0.2
+      });
+      const palm = new THREE.Mesh(handGeo, handMat);
+      gloveGroup.add(palm);
+
+      // Неоновые полосы на перчатках
+      const neonGeo = new THREE.BoxGeometry(0.05, 0.22, 0.5);
+      const neonMat = new THREE.MeshBasicMaterial({ color: 0x00ffff });
+      const neonStrip = new THREE.Mesh(neonGeo, neonMat);
+      neonStrip.position.set(0, 0.01, 0);
+      gloveGroup.add(neonStrip);
+
+      gloveGroup.visible = false;
+      return gloveGroup;
+    }
+
+    // Генерация прилавка магазина
+    function createShopEnvironment() {
+      // Виртуальный стол/стойка
+      const counterGeo = new THREE.BoxGeometry(6, 0.5, 2);
+      const counterMat = new THREE.MeshStandardMaterial({ color: 0x1f1f2e, roughness: 0.3 });
+      const counter = new THREE.Mesh(counterGeo, counterMat);
+      counter.position.set(0, -1.5, 2);
+      scene.add(counter);
+
+      // Спавн товаров на столе
+      ITEMS.forEach((item, index) => {
+        const meshGroup = new THREE.Group();
+        
+        // Корпус вейпа / пачки сигарет
+        const bodyGeo = new THREE.BoxGeometry(0.3, 0.5, 0.2);
+        const bodyMat = new THREE.MeshStandardMaterial({ color: item.color, metalness: 0.7, roughness: 0.2 });
+        const body = new THREE.Mesh(bodyGeo, bodyMat);
+        meshGroup.add(body);
+
+        // Дриптип / фильтр
+        const tipGeo = new THREE.CylinderGeometry(0.04, 0.04, 0.1, 8);
+        const tipMat = new THREE.MeshStandardMaterial({ color: 0x222222 });
+        const tip = new THREE.Mesh(tipGeo, tipMat);
+        tip.position.y = 0.3;
+        meshGroup.add(tip);
+
+        // Позиция на столе
+        meshGroup.position.set(-1.2 + (index * 1.2), -1.1, 2.5);
+        meshGroup.userData = { ...item, originalPos: meshGroup.position.clone(), isGrabbed: false };
+        
+        scene.add(meshGroup);
+        gameObjects.push(meshGroup);
+      });
+    }
+
+    function generateOrder() {
+      if (currentOrder) return; // Пока старый заказ не выполнен, новый не берем
+      currentOrder = CUSTOMER_ORDERS[Math.floor(Math.random() * CUSTOMER_ORDERS.length)];
+      updateHUD('order-display', `WANTS: ${currentOrder}`);
+      updateHUD('alert-display', `GIVE THEM THE ${currentOrder}!`);
+    }
+
+    function updateHUD(className, text) {
+      const elements = document.getElementsByClassName(className);
+      for(let el of elements) { el.innerText = text; }
+    }
+
+    // ТРЕКИНГ РУК И ЖЕСТОВ
+    function onHandResults(results) {
+      handMeshLeft.visible = false;
+      handMeshRight.visible = false;
+
+      if (results.multiHandLandmarks && results.multiHandedness) {
+        for (let i = 0; i < results.multiHandLandmarks.length; i++) {
+          const landmarks = results.multiHandLandmarks[i];
+          const isLeft = results.multiHandedness[i].label === 'Left';
+          const activeGlove = isLeft ? handMeshLeft : handMeshRight;
+
+          // Получаем координаты центра ладони (Landmark 9)
+          const x = (landmarks[9].x - 0.5) * -7; // Зеркалирование и масштабирование
+          const y = (landmarks[9].y - 0.5) * -5 - 0.5;
+          const z = landmarks[9].z * -5 + 2.5;
+
+          activeGlove.visible = true;
+          activeGlove.position.set(x, y, z);
+
+          // Проверка жеста "Щипок" (Pinch) между большим (4) и указательным (8) пальцами
+          const p4 = landmarks[4];
+          const p8 = landmarks[8];
+          const distance = Math.sqrt(Math.pow(p4.x - p8.x, 2) + Math.pow(p4.y - p8.y, 2));
+          const isPinching = distance < 0.05;
+
+          handleInteraction(activeGlove.position, isPinching);
+        }
+      }
+    }
+
+    // Взаимодействие рук с вейпами
+    function handleInteraction(handPos, isPinching) {
+      gameObjects.forEach(obj => {
+        const dist = handPos.distanceTo(obj.position);
+
+        if (dist < 0.6) {
+          if (isPinching) {
+            obj.isGrabbed = true;
+            // Объект следует за рукой
+            obj.position.lerp(handPos, 0.3);
+
+            // МЕХАНИКА КУРЕНИЯ: Поднесли к лицу (близко к камере, центр экрана)
+            if (obj.position.z < 1.2 && Math.abs(obj.position.x) < 0.5) {
+              triggerSmokingEffect(obj.userData.color);
+            }
+          } else if (obj.isGrabbed) {
+            // Отпустили объект
+            obj.isGrabbed = false;
+            
+            // Если отпустили вверху (отдали клиенту)
+            if (obj.position.y > -0.2) {
+              checkCustomerOrder(obj);
+            } else {
+              // Иначе возвращаем товар на стол
+              obj.position.copy(obj.userData.originalPos);
+            }
+          }
+        }
+      });
+    }
+
+    // ЭФФЕКТ КУРЕНИЯ И ДЫМА
+    function triggerSmokingEffect(colorHex) {
+      if (!buzzActive) {
+        buzzActive = true;
+        buzzTimer = 120; // Эффект на 2 секунды (120 кадров)
+        document.getElementById('hud-overlay').classList.add('buzz-effect');
+        updateHUD('alert-display', 'NICOTINE BUZZ ACTIVE...');
+      }
+
+      // Спавним 3D частицы дыма
+      for (let i = 0; i < 3; i++) {
+        const pGeo = new THREE.SphereGeometry(0.08 + Math.random()*0.1, 8, 8);
+        const pMat = new THREE.MeshBasicMaterial({ 
+          color: colorHex, 
+          transparent: true, 
+          opacity: 0.6 
+        });
+        const particle = new THREE.Mesh(pGeo, pMat);
+        // Спавн прямо перед «глазами» игрока
+        particle.position.set((Math.random() - 0.5) * 0.4, -0.2, 1.5);
+        particle.userData = {
+          vx: (Math.random() - 0.5) * 0.02,
+          vy: 0.02 + Math.random() * 0.02,
+          vz: -0.01,
+          life: 60 // время жизни частицы
+        };
+        scene.add(particle);
+        particles.push(particle);
+      }
+    }
+
+    // Проверка заказа покупателя
+    function checkCustomerOrder(obj) {
+      if (currentOrder && obj.userData.name === currentOrder) {
+        playerCash += obj.userData.price;
+        updateHUD('cash-display', `CASH: $${playerCash}`);
+        updateHUD('order-display', 'SUCCESS! +$' + obj.userData.price);
+        currentOrder = null;
+      } else {
+        updateHUD('order-display', 'WRONG ITEM! CLIENT ANGRY');
+      }
+      obj.position.copy(obj.userData.originalPos);
+      obj.isGrabbed = false;
+    }
+
+    // АНИМАЦИЯ И СТЕРЕОРЕНДЕР (SIDE-BY-SIDE)
+    function animate() {
+      requestAnimationFrame(animate);
+
+      // Обновление дыма
+      for (let i = particles.length - 1; i >= 0; i--) {
+        const p = particles[i];
+        p.position.x += p.userData.vx;
+        p.position.y += p.userData.vx;
+        p.position.y += p.userData.vy;
+        p.position.z += p.userData.vz;
+        p.scale.multiplyScalar(1.02); // Дым расширяется
+        p.material.opacity -= 0.015;  // И растворяется
+        p.userData.life--;
+
+        if (p.userData.life <= 0 || p.material.opacity <= 0) {
+          scene.remove(p);
+          particles.splice(i, 1);
+        }
+      }
+
+      // Таймер эффекта опьянения
+      if (buzzActive) {
+        buzzTimer--;
+        if (buzzTimer <= 0) {
+          buzzActive = false;
+          document.getElementById('hud-overlay').classList.remove('buzz-effect');
+          updateHUD('alert-display', 'PINCH TO GRAB');
+        }
+      }
+
+      // Вращение товаров на столе для красоты
+      gameObjects.forEach(obj => {
+        if (!obj.isGrabbed) obj.rotation.y += 0.01;
+      });
+
+      // СТЕРЕОРЕНДЕР ДЛЯ VR BOX (Делим экран на 2 глаза)
+      const w = window.innerWidth;
+      const h = window.innerHeight;
+
+      renderer.clear();
+
+      // ЛЕВЫЙ ГЛАЗ
+      renderer.setViewport(0, 0, w / 2, h);
+      camera.position.x = -0.05; // Смещение межзрачкового расстояния
+      renderer.render(scene, camera);
+
+      // ПРАВЫЙ ГЛАЗ
+      renderer.setViewport(w / 2, 0, w / 2, h);
+      camera.position.x = 0.05;
+      renderer.render(scene, camera);
+    }
+
+    // Автоподгон под поворот экрана Айфона
+    window.addEventListener('resize', () => {
+      if(renderer) {
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        bgCanvas.width = window.innerWidth;
+        bgCanvas.height = window.innerHeight;
+      }
+    });
+  </script>
+</body>
+</html>
